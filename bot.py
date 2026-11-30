@@ -380,12 +380,26 @@ async def start_health_server():
 async def setup_hook():
     await start_health_server()
 
+_SYNCED = False
+
 @bot.event
 async def on_ready():
     rows = await asyncio.to_thread(open_listings_with_messages)
     for row in rows:
         bot.add_view(ListingView(row), message_id=row["message_id"])
-    await bot.tree.sync()
+    global _SYNCED
+    if not _SYNCED:
+        _SYNCED = True
+        # guild-scoped sync: shows instantly and replaces any stale old commands (e.g. /setup)
+        for g in bot.guilds:
+            bot.tree.copy_global_to(guild=g)
+            try:
+                synced = await bot.tree.sync(guild=g)
+                print("synced to", g.name, [c.name for c in synced], flush=True)
+            except Exception as e:
+                print("guild sync failed", g.id, e, flush=True)
+        bot.tree.clear_commands(guild=None)   # remove global copies (no duplicates)
+        await bot.tree.sync()
     print(f"Logged in as {bot.user} ({bot.user.id}); {len(rows)} card(s) re-attached.", flush=True)
 
 @bot.tree.command(name="sell", description="Create a new order card for something you're selling")
