@@ -443,92 +443,146 @@ RULES_TEXT = (
     "5. Staff decisions are final. Ask in **#support** if something is unclear."
 )
 
+import re as _re
+
+def _key(n):
+    return _re.sub(r"[^a-z0-9]+", "", n.lower())
+
+# existing name key -> new clean name (never deletes; only renames/moves)
+CAT_STYLE = {"staffonly": "💼 Staff Only", "important": "📜 Important", "chatting": "💬 Chatting"}
+CH_STYLE = {
+    "announcement": "📢・announcements", "announcements": "📢・announcements",
+    "generalchat": "💬・general-chat", "botcommands": "🤖・bot-commands",
+    "privte": "🔒・private", "private": "🔒・private",
+    "botlogs": "🧾・bot-logs", "stash": "📦・stash", "privatecall": "🔒・private-call",
+    "welcome": "👋・welcome", "orders": "🛒・orders", "support": "🎫・support",
+    "testbot": "🧪・test-bot",
+}
+CAT_ORDER = ["important", "shop", "chatting", "support", "staffonly"]
+
 @bot.tree.command(name="setup_server",
-                  description="Create the standard shop channels and roles (admins only, never deletes)")
+                  description="Tidy this server: consistent names, order, shop channels, roles (no deletes)")
+@app_commands.describe(apply="False = only show the plan. True = do it")
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
-async def setup_server(interaction: discord.Interaction):
+async def setup_server(interaction: discord.Interaction, apply: bool = False):
     guild = interaction.guild
     if not interaction.user.guild_permissions.administrator:
         await interaction.response.send_message("Administrators only.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
     me = guild.me
-    need = ["manage_channels", "manage_roles"]
-    missing = [p for p in need if not getattr(me.guild_permissions, p)]
-    if missing and not me.guild_permissions.administrator:
+    missing = [p for p in ("manage_channels", "manage_roles")
+               if not getattr(me.guild_permissions, p)]
+    if apply and missing and not me.guild_permissions.administrator:
         await interaction.followup.send(
             "I'm missing permissions: " + ", ".join(missing) +
-            ". Give my role Administrator (Server Settings > Roles) and run /setup_server again.",
-            ephemeral=True)
+            ". Give my role Administrator and run again.", ephemeral=True)
         return
 
     log = []
+    async def step(desc, coro):
+        log.append(("DONE " if apply else "WILL ") + desc)
+        if apply:
+            try:
+                return await coro
+            except Exception as e:
+                log.append(f"  failed: {e}")
+        else:
+            coro.close()
+        return None
 
-    async def get_role(name, colour, hoist=False, perms=None):
-        role = discord.utils.get(guild.roles, name=name)
-        if role:
-            log.append(f"role {name}: kept")
-            return role
-        role = await guild.create_role(
-            name=name, colour=colour, hoist=hoist, mentionable=True,
-            permissions=perms or discord.Permissions.none(), reason="shop setup")
-        log.append(f"role {name}: created")
-        return role
+    # --- roles
+    roles = {}
+    for name, col, hoist in (("Owner", BLUE, True),
+                             ("Seller", discord.Colour.from_rgb(60, 190, 255), True),
+                             ("Customer", discord.Colour.from_rgb(120, 200, 245), False)):
+        r = discord.utils.get(guild.roles, name=name)
+        if r:
+            roles[name] = r
+        else:
+            roles[name] = await step(f"create role {name}", guild.create_role(
+                name=name, colour=col, hoist=hoist, mentionable=True, reason="tidy"))
 
-    owner = await get_role("Owner", BLUE, hoist=True)
-    seller = await get_role("Seller", discord.Colour.from_rgb(60, 190, 255), hoist=True)
-    customer = await get_role("Customer", discord.Colour.from_rgb(120, 200, 245))
+    # --- categories: rename to clean style
+    cats = {}
+    for c in guild.categories:
+        k = _key(c.name)
+        cats[k] = c
+        new = CAT_STYLE.get(k)
+        if new and c.name != new:
+            await step(f'rename category "{c.name}" -> "{new}"', c.edit(name=new, reason="tidy"))
+    for k, nm in (("shop", "🛒 Shop"), ("support", "🎫 Support")):
+        if k not in cats:
+            cats[k] = await step(f"create category {nm}", guild.create_category(nm, reason="tidy"))
+
+    # --- channels: rename only (text + voice), keep category
+    seen = set()
+    for ch in guild.channels:
+        if isinstance(ch, discord.CategoryChannel):
+            continue
+        k = _key(ch.name)
+        cat_key = _key(ch.category.name) if ch.category else ""
+        if k == "rules":
+            new = "🔒・staff-rules" if "staff" in cat_key else "📜・rules"
+        else:
+            new = CH_STYLE.get(k)
+        if new:
+            seen.add(_key(new.split("・")[-1]) if "・" in new else k)
+            seen.add(k)
+        if new and ch.name != new:
+            await step(f'rename #{ch.name} -> {new}', ch.edit(name=new, reason="tidy"))
+        elif not new:
+            log.append(f"left alone: {ch.name}")
 
     everyone = guild.default_role
     ro = discord.PermissionOverwrite(view_channel=True, send_messages=False,
                                      add_reactions=True, read_message_history=True)
-    open_chat = discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                            read_message_history=True, attach_files=True)
-    staff_post = discord.PermissionOverwrite(send_messages=True)
+    post = discord.PermissionOverwrite(send_messages=True)
+    chat = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                       read_message_history=True, attach_files=True)
 
-    async def get_category(name):
-        cat = discord.utils.get(guild.categories, name=name)
-        if cat:
-            log.append(f"category {name}: kept")
-            return cat
-        cat = await guild.create_category(name, reason="shop setup")
-        log.append(f"category {name}: created")
-        return cat
+    async def add(key, name, cat, over, topic, first=None):
+        if key in seen or discord.utils.find(lambda c: _key(c.name) == key, guild.text_channels):
+            return
+        if cat is None and apply:
+            return
+        ch = await step(f"create #{name}", guild.create_text_channel(
+            name, category=cat, overwrites=over, topic=topic, reason="tidy"))
+        if ch and first:
+            await ch.send(first)
 
-    async def get_channel(name, category, overwrites, topic, first_message=None):
-        ch = discord.utils.get(guild.text_channels, name=name)
-        if ch:
-            log.append(f"#{name}: kept")
-            return ch
-        ch = await guild.create_text_channel(
-            name, category=category, overwrites=overwrites, topic=topic, reason="shop setup")
-        log.append(f"#{name}: created")
-        if first_message:
-            await ch.send(first_message)
-        return ch
+    ow = {x: post for x in (roles.get("Owner"), roles.get("Seller")) if x}
+    await add("orders", "🛒・orders", cats.get("shop"), {everyone: ro, **ow},
+              "Sellers post order cards with /sell. Press Buy to order.")
+    await add("support", "🎫・support", cats.get("support"), {everyone: chat}, "Questions and help")
+    await add("testbot", "🧪・test-bot", cats.get("support"), {}, "Bot testing")
+    await add("welcome", "👋・welcome", cats.get("important"),
+              {everyone: ro}, "Start here", WELCOME_TEXT)
 
-    info = await get_category("INFORMATION")
-    shop = await get_category("SHOP")
-    help_cat = await get_category("SUPPORT")
+    # --- order categories (apply only reorders what exists)
+    if apply:
+        pos = 0
+        for k in CAT_ORDER:
+            c = cats.get(k)
+            if c:
+                try:
+                    await c.edit(position=pos, reason="tidy")
+                except Exception as e:
+                    log.append(f"  reorder failed: {e}")
+                pos += 1
+    else:
+        log.append("WILL order categories: Important, Shop, Chatting, Support, Staff Only, others after")
 
-    ro_over = {everyone: ro, owner: staff_post}
-    await get_channel("welcome", info, ro_over, "Start here", WELCOME_TEXT)
-    await get_channel("rules", info, ro_over, "Server rules", RULES_TEXT)
-    await get_channel("announcements", info, ro_over, "News and updates")
-    orders_over = {everyone: ro, seller: staff_post, owner: staff_post}
-    await get_channel("orders", shop, orders_over,
-                      "Sellers post order cards with /sell. Press Buy to order.")
-    await get_channel("support", help_cat, {everyone: open_chat}, "Questions and help")
-    await get_channel("test-bot", help_cat, {}, "Bot testing")  # kept if it already exists
-
-    try:
-        await interaction.user.add_roles(owner, reason="shop setup")
-        log.append("gave you the Owner role")
-    except discord.Forbidden:
-        log.append("could not give you the Owner role (move my role above it)")
-
-    await interaction.followup.send("Done.\n" + "\n".join(log), ephemeral=True)
+    if apply and roles.get("Owner"):
+        try:
+            await interaction.user.add_roles(roles["Owner"], reason="tidy")
+            log.append("gave you the Owner role")
+        except discord.Forbidden:
+            log.append("could not give you Owner (move my role above it)")
+    head = "Plan (nothing changed yet). Run /setup_server apply:True to do it.\n" if not apply else "Done.\n"
+    text = head + "\n".join(log)
+    await interaction.followup.send(text[:1900], ephemeral=True)
 
 def main():
     token = os.environ.get("DISCORD_TOKEN")
