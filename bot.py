@@ -242,7 +242,9 @@ class ListingView(discord.ui.LayoutView):
         if not row or is_sold_out(row):
             await interaction.followup.send("Sorry, this item is sold out.", ephemeral=True)
             return
-        if interaction.user.id == row["seller_id"]:
+        is_admin = bool(getattr(interaction.user, "guild_permissions", None)
+                        and interaction.user.guild_permissions.administrator)
+        if interaction.user.id == row["seller_id"] and not is_admin:
             await interaction.followup.send(
                 "You can't buy your own listing. Use Manage instead.", ephemeral=True)
             return
@@ -427,9 +429,9 @@ async def on_ready():
 
 @bot.tree.command(name="sell", description="Create a new order card for something you're selling")
 @app_commands.describe(
-    title="Item title",
-    price="Price, e.g. 165 EGP",
-    stock="How many units are available",
+    title="1) Item name, e.g. Showstopper",
+    price="2) Price with a number, e.g. 165 EGP",
+    stock="3) How many units are for sale (a number), e.g. 5",
     description="Optional extra details",
     image="Optional thumbnail image",
 )
@@ -437,6 +439,11 @@ async def sell(interaction: discord.Interaction, title: str, price: str, stock: 
                description: str = "", image: discord.Attachment = None):
     if stock < 1:
         await interaction.response.send_message("Stock must be at least 1.", ephemeral=True)
+        return
+    if not any(ch.isdigit() for ch in price):
+        await interaction.response.send_message(
+            "The price needs a number, e.g. `165 EGP`. Fields: title = item name, "
+            "price = amount, stock = how many units. Please run /sell again.", ephemeral=True)
         return
     await interaction.response.defer()
     thumb = None
