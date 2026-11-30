@@ -8,96 +8,123 @@ title becomes "Order Completed", a wide SOLD OUT banner appears and the Buy
 button turns into a disabled "Sold Out" button.
 
 Commands: /sell (optional image = thumbnail), /mystock
-Env: DISCORD_TOKEN (required), LOG_CHANNEL_ID (optional), SHOP_DB, PORT
+Env: DISCORD_TOKEN, DATABASE_URL (Postgres) required; LOG_CHANNEL_ID, PORT optional
 """
 
 import io
 import os
-import sqlite3
 from contextlib import closing
 
 import discord
+import psycopg2
+import psycopg2.extras
 from discord import app_commands
 from discord.ext import commands
 from PIL import Image, ImageDraw, ImageFont
 
-DB_PATH = os.environ.get("SHOP_DB", "shop.db")
 LOG_CHANNEL_ID = int(os.environ.get("LOG_CHANNEL_ID", "0")) or None
 FOOTER = "Order bot"
 ACCENT_OPEN = discord.Colour.from_rgb(138, 43, 226)
 ACCENT_DONE = discord.Colour.from_rgb(138, 43, 226)
 
 # ---------------------------------------------------------------- database
+# Postgres (free Neon). DATABASE_URL must be set. A new connection per call so a
+# suspended/idle database just wakes up on the next call.
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    conn = psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor,
+                            connect_timeout=15)
     return conn
 
+def _run(sql, params=(), fetch=None):
+    """fetch: None | 'one' | 'all' | 'rowcount'. Commits."""
+    with closing(db()) as conn:
+        with conn, conn.cursor() as cur:
+            cur.execute(sql, params)
+            if fetch == "one":
+                row = cur.fetchone()
+                return _clean(row)
+            if fetch == "all":
+                return [_clean(r) for r in cur.fetchall()]
+            if fetch == "rowcount":
+                return cur.rowcount
+    return None
+
+def _clean(row):
+    if row is None:
+        return None
+    row = dict(row)
+    if row.get("thumb") is not None:
+        row["thumb"] = bytes(row["thumb"])
+    return row
+
 def init_db():
-    with closing(db()) as conn, conn:
-        conn.executescript("""
+    _run("""
         CREATE TABLE IF NOT EXISTS listings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            guild_id INTEGER NOT NULL,
-            channel_id INTEGER NOT NULL,
-            message_id INTEGER,
-            seller_id INTEGER NOT NULL,
+            id SERIAL PRIMARY KEY,
+            guild_id BIGINT NOT NULL,
+            channel_id BIGINT NOT NULL,
+            message_id BIGINT,
+            seller_id BIGINT NOT NULL,
             title TEXT NOT NULL,
             description TEXT,
             price TEXT NOT NULL,
             stock_total INTEGER NOT NULL,
             stock_left INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'open',
-            thumb BLOB,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
+            thumb BYTEA,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )""")
+    _run("""
         CREATE TABLE IF NOT EXISTS orders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             listing_id INTEGER NOT NULL REFERENCES listings(id),
-            buyer_id INTEGER NOT NULL,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        """)
-        cols = [r["name"] for r in conn.execute("PRAGMA table_info(listings)")]
-        if "thumb" not in cols:
-            conn.execute("ALTER TABLE listings ADD COLUMN thumb BLOB")
+            buyer_id BIGINT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )""")
 
 def get_listing(listing_id: int):
-    with closing(db()) as conn:
-        return conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
+    return _run("SELECT * FROM listings WHERE id = %s", (listing_id,), "one")
+
+def create_listing(guild_id, channel_id, seller_id, title, description, price, stock, thumb):
+    row = _run(
+        "INSERT INTO listings (guild_id, channel_id, seller_id, title, description, price,"
+        " stock_total, stock_left, thumb) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+        (guild_id, channel_id, seller_id, title, description, price, stock, stock,
+         psycopg2.Binary(thumb) if thumb else None), "one")
+    return row["id"]
+
+def open_listings_with_messages():
+    return _run("SELECT * FROM listings WHERE message_id IS NOT NULL", (), "all")
+
+def seller_open_listings(seller_id: int):
+    return _run("SELECT * FROM listings WHERE seller_id = %s AND status = 'open' ORDER BY id DESC",
+                (seller_id,), "all")
 
 def set_message_id(listing_id: int, message_id: int):
-    with closing(db()) as conn, conn:
-        conn.execute("UPDATE listings SET message_id = ? WHERE id = ?", (message_id, listing_id))
+    _run("UPDATE listings SET message_id = %s WHERE id = %s", (message_id, listing_id))
 
 def adjust_stock(listing_id: int, delta: int):
-    with closing(db()) as conn, conn:
-        conn.execute(
-            "UPDATE listings SET stock_left = MIN(stock_total, MAX(0, stock_left + ?)) WHERE id = ?",
-            (delta, listing_id))
+    _run("UPDATE listings SET stock_left = LEAST(stock_total, GREATEST(0, stock_left + %s))"
+         " WHERE id = %s", (delta, listing_id))
 
 def take_one(listing_id: int) -> bool:
     """Atomically take one unit. Returns False if none left."""
-    with closing(db()) as conn, conn:
-        cur = conn.execute(
-            "UPDATE listings SET stock_left = stock_left - 1 "
-            "WHERE id = ? AND stock_left > 0 AND status = 'open'", (listing_id,))
-        return cur.rowcount == 1
+    return _run("UPDATE listings SET stock_left = stock_left - 1 "
+                "WHERE id = %s AND stock_left > 0 AND status = 'open'",
+                (listing_id,), "rowcount") == 1
 
 def set_price(listing_id: int, price: str):
-    with closing(db()) as conn, conn:
-        conn.execute("UPDATE listings SET price = ? WHERE id = ?", (price, listing_id))
+    _run("UPDATE listings SET price = %s WHERE id = %s", (price, listing_id))
 
 def set_status(listing_id: int, status: str):
-    with closing(db()) as conn, conn:
-        conn.execute("UPDATE listings SET status = ? WHERE id = ?", (status, listing_id))
+    _run("UPDATE listings SET status = %s WHERE id = %s", (status, listing_id))
 
 def record_order(listing_id: int, buyer_id: int) -> int:
-    with closing(db()) as conn, conn:
-        cur = conn.execute(
-            "INSERT INTO orders (listing_id, buyer_id) VALUES (?, ?)", (listing_id, buyer_id))
-        return cur.lastrowid
+    return _run("INSERT INTO orders (listing_id, buyer_id) VALUES (%s, %s) RETURNING id",
+                (listing_id, buyer_id), "one")["id"]
 
 # ---------------------------------------------------------------- images
 
@@ -350,8 +377,7 @@ async def setup_hook():
 
 @bot.event
 async def on_ready():
-    with closing(db()) as conn:
-        rows = conn.execute("SELECT * FROM listings WHERE message_id IS NOT NULL").fetchall()
+    rows = open_listings_with_messages()
     for row in rows:
         bot.add_view(ListingView(row), message_id=row["message_id"])
     await bot.tree.sync()
@@ -377,13 +403,9 @@ async def sell(interaction: discord.Interaction, title: str, price: str, stock: 
                 "Image must be a picture under 8 MB.", ephemeral=True)
             return
         thumb = await image.read()
-    with closing(db()) as conn, conn:
-        cur = conn.execute(
-            "INSERT INTO listings (guild_id, channel_id, seller_id, title, description, price,"
-            " stock_total, stock_left, thumb) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (interaction.guild_id, interaction.channel_id, interaction.user.id,
-             title.strip(), description.strip(), price.strip(), stock, stock, thumb))
-        listing_id = cur.lastrowid
+    listing_id = create_listing(interaction.guild_id, interaction.channel_id,
+                                interaction.user.id, title.strip(), description.strip(),
+                                price.strip(), stock, thumb)
     row = get_listing(listing_id)
     await interaction.response.send_message(view=ListingView(row), files=card_files(row))
     msg = await interaction.original_response()
@@ -391,10 +413,7 @@ async def sell(interaction: discord.Interaction, title: str, price: str, stock: 
 
 @bot.tree.command(name="mystock", description="List your open listings")
 async def mystock(interaction: discord.Interaction):
-    with closing(db()) as conn:
-        rows = conn.execute(
-            "SELECT * FROM listings WHERE seller_id = ? AND status = 'open' ORDER BY id DESC",
-            (interaction.user.id,)).fetchall()
+    rows = seller_open_listings(interaction.user.id)
     if not rows:
         await interaction.response.send_message("You have no open listings.", ephemeral=True)
         return
@@ -406,6 +425,8 @@ def main():
     token = os.environ.get("DISCORD_TOKEN")
     if not token:
         raise SystemExit("DISCORD_TOKEN env var is not set.")
+    if not DATABASE_URL:
+        raise SystemExit("DATABASE_URL env var is not set.")
     init_db()
     bot.run(token)
 
