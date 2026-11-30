@@ -396,7 +396,6 @@ async def create_ticket(guild, row, order_id, buyer):
             topic=f"order #{order_id} | buyer:{buyer.id} seller:{row['seller_id']}",
             reason="order ticket")
         await ch.send(
-            f"<@{buyer.id}> <@{row['seller_id']}>",
             view=TicketView(order_id, row["title"], row["price"], buyer.id, row["seller_id"]))
         return ch
     except Exception as e:
