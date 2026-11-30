@@ -474,6 +474,21 @@ async def start_health_server():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", "8080")))
     await site.start()
+    asyncio.create_task(_watchdog())
+
+async def _watchdog():
+    """If the Discord connection stays down for ~5 minutes, exit so the host restarts the bot."""
+    bad = 0
+    while True:
+        await asyncio.sleep(60)
+        if bot.is_ready() and not bot.is_closed():
+            bad = 0
+        else:
+            bad += 1
+            print("watchdog: bot not ready", bad, flush=True)
+            if bad >= 5:
+                print("watchdog: restarting process", flush=True)
+                os._exit(1)
 
 @bot.event
 async def setup_hook():
