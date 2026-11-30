@@ -411,6 +411,18 @@ async def on_ready():
             await bot.http.bulk_upsert_global_commands(bot.application_id, [])
         except Exception as e:
             print("global clear failed", e, flush=True)
+    for g in bot.guilds:   # read-only dump of the channel structure to the log
+        print("STRUCTURE", g.name, g.id, "members", g.member_count, flush=True)
+        for ch in sorted(g.channels, key=lambda c: (c.category.position if c.category else -1, c.category_id or 0, c.position)):
+            if isinstance(ch, discord.CategoryChannel):
+                print(f"STRUCTURE CAT [{ch.position}] {ch.name}", flush=True)
+                continue
+            last = ""
+            lm = getattr(ch, "last_message_id", None)
+            if lm:
+                last = discord.utils.snowflake_time(lm).strftime("%Y-%m-%d")
+            print(f"STRUCTURE   {type(ch).__name__[:5]} #{ch.name} | cat={ch.category.name if ch.category else '-'} | last_msg={last or 'none'}", flush=True)
+        print("STRUCTURE ROLES", [r.name for r in g.roles], flush=True)
     print(f"Logged in as {bot.user} ({bot.user.id}); {len(rows)} card(s) re-attached.", flush=True)
 
 @bot.tree.command(name="sell", description="Create a new order card for something you're selling")
