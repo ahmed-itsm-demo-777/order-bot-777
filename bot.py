@@ -11,6 +11,7 @@ Commands: /sell (optional image = thumbnail), /mystock
 Env: DISCORD_TOKEN, DATABASE_URL (Postgres) required; LOG_CHANNEL_ID, PORT optional
 """
 
+import asyncio
 import io
 import os
 from contextlib import closing
@@ -24,8 +25,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 LOG_CHANNEL_ID = int(os.environ.get("LOG_CHANNEL_ID", "0")) or None
 FOOTER = "Order bot"
-ACCENT_OPEN = discord.Colour.from_rgb(138, 43, 226)
-ACCENT_DONE = discord.Colour.from_rgb(138, 43, 226)
+BLUE = discord.Colour.from_rgb(31, 162, 255)   # matches the bot logo
+ACCENT_OPEN = BLUE
+ACCENT_DONE = BLUE
 
 # ---------------------------------------------------------------- database
 # Postgres (free Neon). DATABASE_URL must be set. A new connection per call so a
@@ -146,24 +148,24 @@ def make_soldout_banner() -> bytes:
     d = ImageDraw.Draw(img)
     for y in range(h):  # vertical dark purple gradient
         t = y / h
-        d.line([(0, y), (w, y)], fill=(int(20 + 30 * t), int(8 + 6 * t), int(40 + 50 * t)))
+        d.line([(0, y), (w, y)], fill=(int(4 + 8 * t), int(14 + 40 * t), int(34 + 90 * t)))
     for i in range(4):  # soft frame lines around the text
         pad = 20 + i * 14
         d.rounded_rectangle([pad, 18 + i * 6, w - pad, h - 18 - i * 6], radius=40,
-                            outline=(110 + i * 25, 50 + i * 14, 190 + i * 15), width=2)
+                            outline=(20 + i * 20, 110 + i * 25, 200 + i * 12), width=2)
     _centered(d, (w / 2, 112), "SOLD OUT", _font(110), (255, 255, 255))
-    _centered(d, (w / 2, 215), "THIS ORDER IS NOW SOLD OUT!", _font(28), (200, 170, 255))
+    _centered(d, (w / 2, 215), "THIS ORDER IS NOW SOLD OUT!", _font(28), (150, 215, 255))
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()
 
 def make_default_thumb() -> bytes:
     s = 256
-    img = Image.new("RGB", (s, s), (24, 16, 48))
+    img = Image.new("RGB", (s, s), (8, 24, 56))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle([10, 10, s - 10, s - 10], radius=30, outline=(140, 80, 230), width=6)
-    d.rectangle([70, 100, 186, 190], outline=(200, 170, 255), width=6)   # box
-    d.polygon([(70, 100), (128, 60), (186, 100)], outline=(200, 170, 255), width=6)
+    d.rounded_rectangle([10, 10, s - 10, s - 10], radius=30, outline=(31, 162, 255), width=6)
+    d.rectangle([70, 100, 186, 190], outline=(150, 215, 255), width=6)   # box
+    d.polygon([(70, 100), (128, 60), (186, 100)], outline=(150, 215, 255), width=6)
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()
@@ -203,12 +205,12 @@ class ListingView(discord.ui.LayoutView):
 
         buy = discord.ui.Button(
             label="Sold Out" if sold else "Buy",
-            style=discord.ButtonStyle.secondary if sold else discord.ButtonStyle.success,
+            style=discord.ButtonStyle.secondary if sold else discord.ButtonStyle.primary,
             emoji=None if sold else "\U0001F6D2",
             disabled=sold, custom_id=f"orderbot:buy:{row['id']}")
         buy.callback = self.on_buy
         manage = discord.ui.Button(
-            label="Manage", style=discord.ButtonStyle.danger,
+            label="Manage", style=discord.ButtonStyle.secondary,
             emoji="\u2699\uFE0F", custom_id=f"orderbot:manage:{row['id']}")
         manage.callback = self.on_manage
 
@@ -235,20 +237,21 @@ class ListingView(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(*children, accent_colour=ACCENT_OPEN))
 
     async def on_buy(self, interaction: discord.Interaction):
-        row = get_listing(self.listing_id)
+        await interaction.response.defer()          # answer Discord inside 3 s
+        row = await asyncio.to_thread(get_listing, self.listing_id)
         if not row or is_sold_out(row):
-            await interaction.response.send_message("Sorry, this item is sold out.", ephemeral=True)
+            await interaction.followup.send("Sorry, this item is sold out.", ephemeral=True)
             return
         if interaction.user.id == row["seller_id"]:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "You can't buy your own listing. Use Manage instead.", ephemeral=True)
             return
-        if not take_one(self.listing_id):
-            await interaction.response.send_message("Sorry, this item is sold out.", ephemeral=True)
+        if not await asyncio.to_thread(take_one, self.listing_id):
+            await interaction.followup.send("Sorry, this item is sold out.", ephemeral=True)
             return
-        order_id = record_order(self.listing_id, interaction.user.id)
-        row = get_listing(self.listing_id)
-        await interaction.response.edit_message(
+        order_id = await asyncio.to_thread(record_order, self.listing_id, interaction.user.id)
+        row = await asyncio.to_thread(get_listing, self.listing_id)
+        await interaction.edit_original_response(
             view=ListingView(row), attachments=card_files(row))
         await interaction.followup.send(
             f"\u2705 Order placed for **{row['title']}** ({row['price']}). "
@@ -272,23 +275,25 @@ class ListingView(discord.ui.LayoutView):
                     pass
 
     async def on_manage(self, interaction: discord.Interaction):
-        row = get_listing(self.listing_id)
+        await interaction.response.defer(ephemeral=True)
+        row = await asyncio.to_thread(get_listing, self.listing_id)
         if not row:
-            await interaction.response.send_message("Listing not found.", ephemeral=True)
+            await interaction.followup.send("Listing not found.", ephemeral=True)
             return
         is_admin = bool(interaction.guild and interaction.user.guild_permissions.manage_guild)
         if interaction.user.id != row["seller_id"] and not is_admin:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Only the seller can manage this listing.", ephemeral=True)
             return
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"Managing **{row['title']}** (#{row['id']}):",
             view=ManageView(self.listing_id), ephemeral=True)
 
 # ---------------------------------------------------------------- manage panel
 
 async def refresh_card(interaction: discord.Interaction, listing_id: int, note: str):
-    row = get_listing(listing_id)
+    """Interaction must already be deferred (ephemeral)."""
+    row = await asyncio.to_thread(get_listing, listing_id)
     guild = interaction.guild
     channel = guild.get_channel(row["channel_id"]) if guild else None
     if channel and row["message_id"]:
@@ -297,10 +302,7 @@ async def refresh_card(interaction: discord.Interaction, listing_id: int, note: 
             await msg.edit(view=ListingView(row), attachments=card_files(row))
         except discord.NotFound:
             pass
-    if interaction.response.is_done():
-        await interaction.followup.send(note, ephemeral=True)
-    else:
-        await interaction.response.send_message(note, ephemeral=True)
+    await interaction.followup.send(note, ephemeral=True)
 
 class RestockModal(discord.ui.Modal, title="Restock"):
     amount = discord.ui.TextInput(label="Add how many units?", placeholder="e.g. 10",
@@ -311,14 +313,15 @@ class RestockModal(discord.ui.Modal, title="Restock"):
         self.listing_id = listing_id
 
     async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
         if not self.amount.value.isdigit():
-            await interaction.response.send_message("Amount must be a number.", ephemeral=True)
+            await interaction.followup.send("Amount must be a number.", ephemeral=True)
             return
         n = int(self.amount.value)
-        adjust_stock(self.listing_id, n)
-        row = get_listing(self.listing_id)
+        await asyncio.to_thread(adjust_stock, self.listing_id, n)
+        row = await asyncio.to_thread(get_listing, self.listing_id)
         if row["status"] == "closed" and row["stock_left"] > 0:
-            set_status(self.listing_id, "open")
+            await asyncio.to_thread(set_status, self.listing_id, "open")
         await refresh_card(interaction, self.listing_id, f"Restocked +{n}.")
 
 class PriceModal(discord.ui.Modal, title="Edit price"):
@@ -329,7 +332,8 @@ class PriceModal(discord.ui.Modal, title="Edit price"):
         self.listing_id = listing_id
 
     async def on_submit(self, interaction: discord.Interaction):
-        set_price(self.listing_id, self.price.value.strip())
+        await interaction.response.defer(ephemeral=True)
+        await asyncio.to_thread(set_price, self.listing_id, self.price.value.strip())
         await refresh_card(interaction, self.listing_id,
                            f"Price updated to {self.price.value.strip()}.")
 
@@ -348,7 +352,8 @@ class ManageView(discord.ui.View):
 
     @discord.ui.button(label="Close listing", style=discord.ButtonStyle.danger, emoji="\U0001F6D1")
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
-        set_status(self.listing_id, "closed")
+        await interaction.response.defer(ephemeral=True)
+        await asyncio.to_thread(set_status, self.listing_id, "closed")
         await refresh_card(interaction, self.listing_id, "Listing closed.")
 
 # ---------------------------------------------------------------- bot
@@ -377,7 +382,7 @@ async def setup_hook():
 
 @bot.event
 async def on_ready():
-    rows = open_listings_with_messages()
+    rows = await asyncio.to_thread(open_listings_with_messages)
     for row in rows:
         bot.add_view(ListingView(row), message_id=row["message_id"])
     await bot.tree.sync()
@@ -396,30 +401,134 @@ async def sell(interaction: discord.Interaction, title: str, price: str, stock: 
     if stock < 1:
         await interaction.response.send_message("Stock must be at least 1.", ephemeral=True)
         return
+    await interaction.response.defer()
     thumb = None
     if image is not None:
         if not (image.content_type or "").startswith("image/") or image.size > 8_000_000:
-            await interaction.response.send_message(
-                "Image must be a picture under 8 MB.", ephemeral=True)
+            await interaction.followup.send("Image must be a picture under 8 MB.", ephemeral=True)
             return
         thumb = await image.read()
-    listing_id = create_listing(interaction.guild_id, interaction.channel_id,
-                                interaction.user.id, title.strip(), description.strip(),
-                                price.strip(), stock, thumb)
-    row = get_listing(listing_id)
-    await interaction.response.send_message(view=ListingView(row), files=card_files(row))
-    msg = await interaction.original_response()
-    set_message_id(listing_id, msg.id)
+    listing_id = await asyncio.to_thread(
+        create_listing, interaction.guild_id, interaction.channel_id, interaction.user.id,
+        title.strip(), description.strip(), price.strip(), stock, thumb)
+    row = await asyncio.to_thread(get_listing, listing_id)
+    msg = await interaction.followup.send(view=ListingView(row), files=card_files(row), wait=True)
+    await asyncio.to_thread(set_message_id, listing_id, msg.id)
 
 @bot.tree.command(name="mystock", description="List your open listings")
 async def mystock(interaction: discord.Interaction):
-    rows = seller_open_listings(interaction.user.id)
+    await interaction.response.defer(ephemeral=True)
+    rows = await asyncio.to_thread(seller_open_listings, interaction.user.id)
     if not rows:
-        await interaction.response.send_message("You have no open listings.", ephemeral=True)
+        await interaction.followup.send("You have no open listings.", ephemeral=True)
         return
     lines = [f"#{r['id']} \u2014 **{r['title']}** ({r['price']}) \u2014 "
              f"{r['stock_left']}/{r['stock_total']} left" for r in rows]
-    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+    await interaction.followup.send("\n".join(lines), ephemeral=True)
+
+# ---------------------------------------------------------------- server setup
+
+WELCOME_TEXT = (
+    "## Welcome\n"
+    "This is a trusted marketplace. Browse the **#orders** channel to see what's for sale and "
+    "press **Buy** on a card to place an order. Need help? Open **#support**.\n"
+    "Please read **#rules** first."
+)
+RULES_TEXT = (
+    "## Rules\n"
+    "1. Be respectful to everyone.\n"
+    "2. Only buy and sell inside this server, through the order cards.\n"
+    "3. No scams, fake listings or spam. Sellers must deliver what they list.\n"
+    "4. Never share passwords or payment details in public channels.\n"
+    "5. Staff decisions are final. Ask in **#support** if something is unclear."
+)
+
+@bot.tree.command(name="setup_server",
+                  description="Create the standard shop channels and roles (admins only, never deletes)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def setup_server(interaction: discord.Interaction):
+    guild = interaction.guild
+    if not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("Administrators only.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    me = guild.me
+    need = ["manage_channels", "manage_roles"]
+    missing = [p for p in need if not getattr(me.guild_permissions, p)]
+    if missing and not me.guild_permissions.administrator:
+        await interaction.followup.send(
+            "I'm missing permissions: " + ", ".join(missing) +
+            ". Give my role Administrator (Server Settings > Roles) and run /setup_server again.",
+            ephemeral=True)
+        return
+
+    log = []
+
+    async def get_role(name, colour, hoist=False, perms=None):
+        role = discord.utils.get(guild.roles, name=name)
+        if role:
+            log.append(f"role {name}: kept")
+            return role
+        role = await guild.create_role(
+            name=name, colour=colour, hoist=hoist, mentionable=True,
+            permissions=perms or discord.Permissions.none(), reason="shop setup")
+        log.append(f"role {name}: created")
+        return role
+
+    owner = await get_role("Owner", BLUE, hoist=True)
+    seller = await get_role("Seller", discord.Colour.from_rgb(60, 190, 255), hoist=True)
+    customer = await get_role("Customer", discord.Colour.from_rgb(120, 200, 245))
+
+    everyone = guild.default_role
+    ro = discord.PermissionOverwrite(view_channel=True, send_messages=False,
+                                     add_reactions=True, read_message_history=True)
+    open_chat = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                            read_message_history=True, attach_files=True)
+    staff_post = discord.PermissionOverwrite(send_messages=True)
+
+    async def get_category(name):
+        cat = discord.utils.get(guild.categories, name=name)
+        if cat:
+            log.append(f"category {name}: kept")
+            return cat
+        cat = await guild.create_category(name, reason="shop setup")
+        log.append(f"category {name}: created")
+        return cat
+
+    async def get_channel(name, category, overwrites, topic, first_message=None):
+        ch = discord.utils.get(guild.text_channels, name=name)
+        if ch:
+            log.append(f"#{name}: kept")
+            return ch
+        ch = await guild.create_text_channel(
+            name, category=category, overwrites=overwrites, topic=topic, reason="shop setup")
+        log.append(f"#{name}: created")
+        if first_message:
+            await ch.send(first_message)
+        return ch
+
+    info = await get_category("INFORMATION")
+    shop = await get_category("SHOP")
+    help_cat = await get_category("SUPPORT")
+
+    ro_over = {everyone: ro, owner: staff_post}
+    await get_channel("welcome", info, ro_over, "Start here", WELCOME_TEXT)
+    await get_channel("rules", info, ro_over, "Server rules", RULES_TEXT)
+    await get_channel("announcements", info, ro_over, "News and updates")
+    orders_over = {everyone: ro, seller: staff_post, owner: staff_post}
+    await get_channel("orders", shop, orders_over,
+                      "Sellers post order cards with /sell. Press Buy to order.")
+    await get_channel("support", help_cat, {everyone: open_chat}, "Questions and help")
+    await get_channel("test-bot", help_cat, {}, "Bot testing")  # kept if it already exists
+
+    try:
+        await interaction.user.add_roles(owner, reason="shop setup")
+        log.append("gave you the Owner role")
+    except discord.Forbidden:
+        log.append("could not give you the Owner role (move my role above it)")
+
+    await interaction.followup.send("Done.\n" + "\n".join(log), ephemeral=True)
 
 def main():
     token = os.environ.get("DISCORD_TOKEN")
