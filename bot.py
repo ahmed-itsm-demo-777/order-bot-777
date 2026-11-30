@@ -549,6 +549,21 @@ async def on_ready():
         if await asyncio.to_thread(_once, "remove_voice2"):   # runs only the first time
             for g in bot.guilds:
                 await remove_voice(g)
+        if await asyncio.to_thread(_once, "restore_private_call"):
+            for g in bot.guilds:
+                try:
+                    staff = next((c for c in g.categories if _key(c.name) == "staffonly"), None)
+                    if staff and not any(isinstance(c, discord.VoiceChannel) and _key(c.name) == "privatecall"
+                                         for c in g.channels):
+                        vc = await g.create_voice_channel("\U0001F512 Private Call", category=staff,
+                                                           reason="restore (kept by owner)")
+                        print("restored Private Call", vc.id, flush=True)
+                    for c in list(g.categories):
+                        if _key(c.name) == "voicechannels" and not c.channels:
+                            await c.delete(reason="owner asked: remove voice")
+                            print("removed empty Voice category", flush=True)
+                except Exception as e:
+                    print("restore failed", e, flush=True)
         if await asyncio.to_thread(_once, "ahmed_only"):
             for g in bot.guilds:
                 try:
