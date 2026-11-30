@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
 """
-Discord Order Bot (Fusionhub-style order cards)
-- Sellers create listings with /sell: the bot posts an order card embed with
-  title, price, remaining stock (e.g. 3/55), order ID, seller mention,
-  a Buy button and a Manage button (seller/admins only).
-- Buyers press Buy: stock decrements, an order is recorded, seller is notified.
-- When stock reaches 0 the card flips to a SOLD OUT state.
-- Listings and orders persist in shop.db (SQLite), so restarts are safe.
+Discord Order Bot - order cards (Components V2 layout).
 
-Env: DISCORD_TOKEN must be set.
+Card layout: title, "Order Details" section with thumbnail, Remaining / Price /
+Order ID / Seller lines, buttons (Buy / Manage), footer. When stock hits 0 the
+title becomes "Order Completed", a wide SOLD OUT banner appears and the Buy
+button turns into a disabled "Sold Out" button.
+
+Commands: /sell (optional image = thumbnail), /mystock
+Env: DISCORD_TOKEN (required), LOG_CHANNEL_ID (optional), SHOP_DB, PORT
 """
 
+import io
 import os
-import re
 import sqlite3
 from contextlib import closing
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+from PIL import Image, ImageDraw, ImageFont
 
 DB_PATH = os.environ.get("SHOP_DB", "shop.db")
 LOG_CHANNEL_ID = int(os.environ.get("LOG_CHANNEL_ID", "0")) or None
+FOOTER = "Order bot"
+ACCENT_OPEN = discord.Colour.from_rgb(138, 43, 226)
+ACCENT_DONE = discord.Colour.from_rgb(138, 43, 226)
 
 # ---------------------------------------------------------------- database
 
@@ -44,7 +48,8 @@ def init_db():
             price TEXT NOT NULL,
             stock_total INTEGER NOT NULL,
             stock_left INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'open',   -- open | closed
+            status TEXT NOT NULL DEFAULT 'open',
+            thumb BLOB,
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
         CREATE TABLE IF NOT EXISTS orders (
@@ -54,14 +59,13 @@ def init_db():
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
         """)
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(listings)")]
+        if "thumb" not in cols:
+            conn.execute("ALTER TABLE listings ADD COLUMN thumb BLOB")
 
 def get_listing(listing_id: int):
     with closing(db()) as conn:
         return conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
-
-def get_listing_by_message(message_id: int):
-    with closing(db()) as conn:
-        return conn.execute("SELECT * FROM listings WHERE message_id = ?", (message_id,)).fetchone()
 
 def set_message_id(listing_id: int, message_id: int):
     with closing(db()) as conn, conn:
@@ -72,6 +76,14 @@ def adjust_stock(listing_id: int, delta: int):
         conn.execute(
             "UPDATE listings SET stock_left = MIN(stock_total, MAX(0, stock_left + ?)) WHERE id = ?",
             (delta, listing_id))
+
+def take_one(listing_id: int) -> bool:
+    """Atomically take one unit. Returns False if none left."""
+    with closing(db()) as conn, conn:
+        cur = conn.execute(
+            "UPDATE listings SET stock_left = stock_left - 1 "
+            "WHERE id = ? AND stock_left > 0 AND status = 'open'", (listing_id,))
+        return cur.rowcount == 1
 
 def set_price(listing_id: int, price: str):
     with closing(db()) as conn, conn:
@@ -87,30 +99,181 @@ def record_order(listing_id: int, buyer_id: int) -> int:
             "INSERT INTO orders (listing_id, buyer_id) VALUES (?, ?)", (listing_id, buyer_id))
         return cur.lastrowid
 
-def order_count(listing_id: int) -> int:
-    with closing(db()) as conn:
-        return conn.execute(
-            "SELECT COUNT(*) c FROM orders WHERE listing_id = ?", (listing_id,)).fetchone()["c"]
+# ---------------------------------------------------------------- images
 
-# ---------------------------------------------------------------- embed
+def _font(size: int):
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
-def listing_embed(row) -> discord.Embed:
-    sold_out = row["stock_left"] <= 0 or row["status"] != "open"
-    color = discord.Color.red() if sold_out else discord.Color.blurple()
-    title = row["title"] if not sold_out else f"{row['title']}  |  SOLD OUT"
-    embed = discord.Embed(title=title, description=row["description"] or None, color=color)
-    embed.add_field(name="Price", value=row["price"], inline=True)
-    embed.add_field(name="Remaining", value=f"{row['stock_left']}/{row['stock_total']}", inline=True)
-    embed.add_field(name="Order ID", value=f"#{row['id']}", inline=True)
-    embed.add_field(name="Seller", value=f"<@{row['seller_id']}>", inline=True)
-    embed.add_field(name="Orders", value=str(order_count(row["id"])), inline=True)
-    if sold_out:
-        embed.set_footer(text="This item is sold out")
+def _centered(draw, xy_center, text, font, fill):
+    box = draw.textbbox((0, 0), text, font=font)
+    w, h = box[2] - box[0], box[3] - box[1]
+    draw.text((xy_center[0] - w / 2 - box[0], xy_center[1] - h / 2 - box[1]),
+              text, font=font, fill=fill)
+
+def make_soldout_banner() -> bytes:
+    w, h = 1000, 300
+    img = Image.new("RGB", (w, h))
+    d = ImageDraw.Draw(img)
+    for y in range(h):  # vertical dark purple gradient
+        t = y / h
+        d.line([(0, y), (w, y)], fill=(int(20 + 30 * t), int(8 + 6 * t), int(40 + 50 * t)))
+    for i in range(4):  # soft frame lines around the text
+        pad = 20 + i * 14
+        d.rounded_rectangle([pad, 18 + i * 6, w - pad, h - 18 - i * 6], radius=40,
+                            outline=(110 + i * 25, 50 + i * 14, 190 + i * 15), width=2)
+    _centered(d, (w / 2, 112), "SOLD OUT", _font(110), (255, 255, 255))
+    _centered(d, (w / 2, 215), "THIS ORDER IS NOW SOLD OUT!", _font(28), (200, 170, 255))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+def make_default_thumb() -> bytes:
+    s = 256
+    img = Image.new("RGB", (s, s), (24, 16, 48))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([10, 10, s - 10, s - 10], radius=30, outline=(140, 80, 230), width=6)
+    d.rectangle([70, 100, 186, 190], outline=(200, 170, 255), width=6)   # box
+    d.polygon([(70, 100), (128, 60), (186, 100)], outline=(200, 170, 255), width=6)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+_BANNER = make_soldout_banner()
+_DEFAULT_THUMB = make_default_thumb()
+
+def card_files(row):
+    files = [discord.File(io.BytesIO(row["thumb"] or _DEFAULT_THUMB), filename="thumb.png")]
+    if is_sold_out(row):
+        files.append(discord.File(io.BytesIO(_BANNER), filename="soldout.png"))
+    return files
+
+# ---------------------------------------------------------------- card
+
+def is_sold_out(row) -> bool:
+    return row["stock_left"] <= 0 or row["status"] != "open"
+
+class ListingView(discord.ui.LayoutView):
+    """The order card. Persistent: buttons carry the listing id in their custom_id."""
+
+    def __init__(self, row):
+        super().__init__(timeout=None)
+        self.listing_id = row["id"]
+        sold = is_sold_out(row)
+
+        title = "Order Completed" if sold else "New Order"
+        details = f"\u2570 **{row['title']}**"
+        if row["description"]:
+            details += f"\n{row['description']}"
+        lines = (
+            f"\u203a Remaining : **{row['stock_left']}/{row['stock_total']}**\n"
+            f"\u203a Price : **{row['price']}**\n"
+            f"\u203a Order ID : **#{row['id']}**\n"
+            f"\u203a Seller : <@{row['seller_id']}>"
+        )
+
+        buy = discord.ui.Button(
+            label="Sold Out" if sold else "Buy",
+            style=discord.ButtonStyle.secondary if sold else discord.ButtonStyle.success,
+            emoji=None if sold else "\U0001F6D2",
+            disabled=sold, custom_id=f"orderbot:buy:{row['id']}")
+        buy.callback = self.on_buy
+        manage = discord.ui.Button(
+            label="Manage", style=discord.ButtonStyle.danger,
+            emoji="\u2699\uFE0F", custom_id=f"orderbot:manage:{row['id']}")
+        manage.callback = self.on_manage
+
+        children = [
+            discord.ui.TextDisplay(f"## {title}"),
+            discord.ui.Separator(),
+            discord.ui.Section(
+                discord.ui.TextDisplay(f"### \u203a Order Details\n{details}"),
+                accessory=discord.ui.Thumbnail("attachment://thumb.png")),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(lines),
+            discord.ui.Separator(),
+        ]
+        if sold:
+            children += [
+                discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://soldout.png")),
+                discord.ui.Separator(),
+            ]
+        children += [
+            discord.ui.ActionRow(buy, manage),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(f"-# \u26A1 \u2022 {FOOTER}"),
+        ]
+        self.add_item(discord.ui.Container(*children, accent_colour=ACCENT_OPEN))
+
+    async def on_buy(self, interaction: discord.Interaction):
+        row = get_listing(self.listing_id)
+        if not row or is_sold_out(row):
+            await interaction.response.send_message("Sorry, this item is sold out.", ephemeral=True)
+            return
+        if interaction.user.id == row["seller_id"]:
+            await interaction.response.send_message(
+                "You can't buy your own listing. Use Manage instead.", ephemeral=True)
+            return
+        if not take_one(self.listing_id):
+            await interaction.response.send_message("Sorry, this item is sold out.", ephemeral=True)
+            return
+        order_id = record_order(self.listing_id, interaction.user.id)
+        row = get_listing(self.listing_id)
+        await interaction.response.edit_message(
+            view=ListingView(row), attachments=card_files(row))
+        await interaction.followup.send(
+            f"\u2705 Order placed for **{row['title']}** ({row['price']}). "
+            f"Order #{order_id}. The seller has been notified.", ephemeral=True)
+
+        notice = (f"\U0001F6D2 New order #{order_id}: **{row['title']}** ({row['price']}) "
+                  f"bought by {interaction.user.mention}. "
+                  f"Remaining: {row['stock_left']}/{row['stock_total']}.")
+        sent = False
+        if LOG_CHANNEL_ID and interaction.guild:
+            channel = interaction.guild.get_channel(LOG_CHANNEL_ID)
+            if channel:
+                await channel.send(notice)
+                sent = True
+        if not sent and interaction.guild:
+            seller = interaction.guild.get_member(row["seller_id"])
+            if seller:
+                try:
+                    await seller.send(notice)
+                except discord.Forbidden:
+                    pass
+
+    async def on_manage(self, interaction: discord.Interaction):
+        row = get_listing(self.listing_id)
+        if not row:
+            await interaction.response.send_message("Listing not found.", ephemeral=True)
+            return
+        is_admin = bool(interaction.guild and interaction.user.guild_permissions.manage_guild)
+        if interaction.user.id != row["seller_id"] and not is_admin:
+            await interaction.response.send_message(
+                "Only the seller can manage this listing.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"Managing **{row['title']}** (#{row['id']}):",
+            view=ManageView(self.listing_id), ephemeral=True)
+
+# ---------------------------------------------------------------- manage panel
+
+async def refresh_card(interaction: discord.Interaction, listing_id: int, note: str):
+    row = get_listing(listing_id)
+    guild = interaction.guild
+    channel = guild.get_channel(row["channel_id"]) if guild else None
+    if channel and row["message_id"]:
+        try:
+            msg = channel.get_partial_message(row["message_id"])
+            await msg.edit(view=ListingView(row), attachments=card_files(row))
+        except discord.NotFound:
+            pass
+    if interaction.response.is_done():
+        await interaction.followup.send(note, ephemeral=True)
     else:
-        embed.set_footer(text="Press Buy to place your order")
-    return embed
-
-# ---------------------------------------------------------------- views
+        await interaction.response.send_message(note, ephemeral=True)
 
 class RestockModal(discord.ui.Modal, title="Restock"):
     amount = discord.ui.TextInput(label="Add how many units?", placeholder="e.g. 10",
@@ -124,9 +287,12 @@ class RestockModal(discord.ui.Modal, title="Restock"):
         if not self.amount.value.isdigit():
             await interaction.response.send_message("Amount must be a number.", ephemeral=True)
             return
-        adjust_stock(self.listing_id, int(self.amount.value))
-        await refresh_card(interaction, self.listing_id,
-                           note=f"Restocked +{int(self.amount.value)}.")
+        n = int(self.amount.value)
+        adjust_stock(self.listing_id, n)
+        row = get_listing(self.listing_id)
+        if row["status"] == "closed" and row["stock_left"] > 0:
+            set_status(self.listing_id, "open")
+        await refresh_card(interaction, self.listing_id, f"Restocked +{n}.")
 
 class PriceModal(discord.ui.Modal, title="Edit price"):
     price = discord.ui.TextInput(label="New price", placeholder="e.g. 50 EGP", max_length=50)
@@ -138,120 +304,33 @@ class PriceModal(discord.ui.Modal, title="Edit price"):
     async def on_submit(self, interaction: discord.Interaction):
         set_price(self.listing_id, self.price.value.strip())
         await refresh_card(interaction, self.listing_id,
-                           note=f"Price updated to {self.price.value.strip()}.")
+                           f"Price updated to {self.price.value.strip()}.")
 
 class ManageView(discord.ui.View):
-    """Ephemeral manage panel shown to the seller."""
-
     def __init__(self, listing_id: int):
         super().__init__(timeout=300)
         self.listing_id = listing_id
 
-    @discord.ui.button(label="Restock", style=discord.ButtonStyle.success, emoji="📦")
+    @discord.ui.button(label="Restock", style=discord.ButtonStyle.success, emoji="\U0001F4E6")
     async def restock(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(RestockModal(self.listing_id))
 
-    @discord.ui.button(label="Edit price", style=discord.ButtonStyle.primary, emoji="💲")
+    @discord.ui.button(label="Edit price", style=discord.ButtonStyle.primary, emoji="\U0001F4B2")
     async def edit_price(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(PriceModal(self.listing_id))
 
-    @discord.ui.button(label="Close listing", style=discord.ButtonStyle.danger, emoji="🛑")
+    @discord.ui.button(label="Close listing", style=discord.ButtonStyle.danger, emoji="\U0001F6D1")
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
         set_status(self.listing_id, "closed")
-        await refresh_card(interaction, self.listing_id, note="Listing closed.")
-
-class ListingView(discord.ui.View):
-    """The persistent card view: Buy + Manage."""
-
-    def __init__(self, listing_id: int, sold_out: bool = False):
-        super().__init__(timeout=None)
-        self.listing_id = listing_id
-        self.buy.disabled = sold_out
-
-    @discord.ui.button(label="Buy", style=discord.ButtonStyle.success,
-                       emoji="🛒", custom_id="orderbot:buy")
-    async def buy(self, interaction: discord.Interaction, button: discord.ui.Button):
-        row = get_listing(self.listing_id)
-        if not row or row["status"] != "open" or row["stock_left"] <= 0:
-            await interaction.response.send_message("Sorry, this item is sold out.",
-                                                    ephemeral=True)
-            return
-        if interaction.user.id == row["seller_id"]:
-            await interaction.response.send_message(
-                "You can't buy your own listing. Use Manage instead.", ephemeral=True)
-            return
-        adjust_stock(self.listing_id, -1)
-        order_id = record_order(self.listing_id, interaction.user.id)
-        row = get_listing(self.listing_id)
-        await refresh_card_message(interaction, row)
-
-        await interaction.followup.send(
-            f"✅ Order placed for **{row['title']}** ({row['price']}). "
-            f"Order #{order_id}. The seller has been notified.", ephemeral=True)
-
-        seller = interaction.guild.get_member(row["seller_id"]) if interaction.guild else None
-        notice = (f"🛒 New order #{order_id}: **{row['title']}** ({row['price']}) "
-                  f"bought by {interaction.user.mention}. "
-                  f"Remaining: {row['stock_left']}/{row['stock_total']}.")
-        logged = False
-        if LOG_CHANNEL_ID and interaction.guild:
-            channel = interaction.guild.get_channel(LOG_CHANNEL_ID)
-            if channel:
-                await channel.send(notice)
-                logged = True
-        if not logged and seller:
-            try:
-                await seller.send(notice)
-            except discord.Forbidden:
-                pass
-
-    @discord.ui.button(label="Manage", style=discord.ButtonStyle.secondary,
-                       emoji="⚙️", custom_id="orderbot:manage")
-    async def manage(self, interaction: discord.Interaction, button: discord.ui.Button):
-        row = get_listing(self.listing_id)
-        if not row:
-            await interaction.response.send_message("Listing not found.", ephemeral=True)
-            return
-        is_admin = (interaction.guild and interaction.user.guild_permissions.manage_guild)
-        if interaction.user.id != row["seller_id"] and not is_admin:
-            await interaction.response.send_message(
-                "Only the seller can manage this listing.", ephemeral=True)
-            return
-        await interaction.response.send_message(
-            f"Managing **{row['title']}** (#{row['id']}):", view=ManageView(self.listing_id),
-            ephemeral=True)
-
-async def refresh_card_message(interaction: discord.Interaction, row):
-    sold_out = row["stock_left"] <= 0 or row["status"] != "open"
-    await interaction.response.edit_message(
-        embed=listing_embed(row), view=ListingView(row["id"], sold_out))
-
-async def refresh_card(interaction: discord.Interaction, listing_id: int, note: str):
-    """After a manage action: update the card message and confirm ephemerally."""
-    row = get_listing(listing_id)
-    guild = interaction.guild
-    channel = guild.get_channel(row["channel_id"]) if guild else None
-    if channel and row["message_id"]:
-        try:
-            msg = await channel.fetch_message(row["message_id"])
-            sold_out = row["stock_left"] <= 0 or row["status"] != "open"
-            await msg.edit(embed=listing_embed(row), view=ListingView(row["id"], sold_out))
-        except discord.NotFound:
-            pass
-    if interaction.response.is_done():
-        await interaction.followup.send(note, ephemeral=True)
-    else:
-        await interaction.response.send_message(note, ephemeral=True)
+        await refresh_card(interaction, self.listing_id, "Listing closed.")
 
 # ---------------------------------------------------------------- bot
 
 intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 async def start_health_server():
-    """Tiny HTTP endpoint so a free web host (Render) and an external pinger keep it awake."""
+    """Tiny HTTP endpoint so a free web host and an external pinger keep it awake."""
     from aiohttp import web
     app = web.Application()
 
@@ -271,37 +350,42 @@ async def setup_hook():
 
 @bot.event
 async def on_ready():
-    # Re-attach views to cards from before a restart
     with closing(db()) as conn:
         rows = conn.execute("SELECT * FROM listings WHERE message_id IS NOT NULL").fetchall()
     for row in rows:
-        sold_out = row["stock_left"] <= 0 or row["status"] != "open"
-        bot.add_view(ListingView(row["id"], sold_out))
+        bot.add_view(ListingView(row), message_id=row["message_id"])
     await bot.tree.sync()
-    print(f"Logged in as {bot.user} ({bot.user.id}); {len(rows)} listing view(s) re-attached.")
+    print(f"Logged in as {bot.user} ({bot.user.id}); {len(rows)} card(s) re-attached.", flush=True)
 
 @bot.tree.command(name="sell", description="Create a new order card for something you're selling")
 @app_commands.describe(
     title="Item title",
-    price="Price, e.g. 50 EGP",
+    price="Price, e.g. 165 EGP",
     stock="How many units are available",
     description="Optional extra details",
+    image="Optional thumbnail image",
 )
 async def sell(interaction: discord.Interaction, title: str, price: str, stock: int,
-               description: str = ""):
+               description: str = "", image: discord.Attachment = None):
     if stock < 1:
         await interaction.response.send_message("Stock must be at least 1.", ephemeral=True)
         return
+    thumb = None
+    if image is not None:
+        if not (image.content_type or "").startswith("image/") or image.size > 8_000_000:
+            await interaction.response.send_message(
+                "Image must be a picture under 8 MB.", ephemeral=True)
+            return
+        thumb = await image.read()
     with closing(db()) as conn, conn:
         cur = conn.execute(
             "INSERT INTO listings (guild_id, channel_id, seller_id, title, description, price,"
-            " stock_total, stock_left) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " stock_total, stock_left, thumb) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (interaction.guild_id, interaction.channel_id, interaction.user.id,
-             title.strip(), description.strip(), price.strip(), stock, stock))
+             title.strip(), description.strip(), price.strip(), stock, stock, thumb))
         listing_id = cur.lastrowid
     row = get_listing(listing_id)
-    await interaction.response.send_message(
-        embed=listing_embed(row), view=ListingView(listing_id, sold_out=False))
+    await interaction.response.send_message(view=ListingView(row), files=card_files(row))
     msg = await interaction.original_response()
     set_message_id(listing_id, msg.id)
 
@@ -314,8 +398,8 @@ async def mystock(interaction: discord.Interaction):
     if not rows:
         await interaction.response.send_message("You have no open listings.", ephemeral=True)
         return
-    lines = [f"#{r['id']} — **{r['title']}** ({r['price']}) — {r['stock_left']}/{r['stock_total']} left"
-             for r in rows]
+    lines = [f"#{r['id']} \u2014 **{r['title']}** ({r['price']}) \u2014 "
+             f"{r['stock_left']}/{r['stock_total']} left" for r in rows]
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 def main():
