@@ -481,20 +481,35 @@ async def setup_hook():
     await start_health_server()
 
 async def remove_voice(guild):
-    """Approved by the owner: remove the voice channels (MAIN, MUSIC, Private Call) and the Voice category."""
-    for ch in list(guild.voice_channels) + list(guild.stage_channels):
-        try:
-            await ch.delete(reason="owner asked: remove voice")
-            print("removed voice channel", ch.name, flush=True)
-        except Exception as e:
-            print("voice remove failed", ch.name, e, flush=True)
+    """Approved by the owner: remove the Voice category with [MAIN] and [MUSIC]. Private Call is kept."""
     for cat in list(guild.categories):
-        if _key(cat.name) == "voicechannels" and not cat.channels:
-            try:
-                await cat.delete(reason="owner asked: remove voice")
-                print("removed category", cat.name, flush=True)
-            except Exception as e:
-                print("voice category remove failed", e, flush=True)
+        if _key(cat.name) == "voicechannels":
+            for ch in list(cat.channels):
+                if _key(ch.name) in ("main", "music"):
+                    try:
+                        await ch.delete(reason="owner asked: remove voice")
+                        print("removed voice channel", ch.name, flush=True)
+                    except Exception as e:
+                        print("voice remove failed", ch.name, e, flush=True)
+            fresh = guild.get_channel(cat.id)
+            if fresh is not None and not fresh.channels:
+                try:
+                    await fresh.delete(reason="owner asked: remove voice")
+                    print("removed category", cat.name, flush=True)
+                except Exception as e:
+                    print("voice category remove failed", e, flush=True)
+
+async def make_private_category(guild):
+    """Owner-only category: hidden from everyone, visible to the server owner and the bot."""
+    owner = guild.get_member(guild.owner_id) or await guild.fetch_member(guild.owner_id)
+    over = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
+            owner: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                               read_message_history=True, attach_files=True)}
+    cat = await guild.create_category("\U0001F464 Ahmed Only", overwrites=over, reason="owner asked")
+    for name in ("\U0001F512\u30fbnotes", "\U0001F4CC\u30fbtodo"):
+        await guild.create_text_channel(name, category=cat, overwrites=over, reason="owner asked")
+    print("created Ahmed Only for owner id", guild.owner_id, owner, flush=True)
 
 _SYNCED = False
 
@@ -527,13 +542,19 @@ async def on_ready():
                 print("synced to", g.name, [c.name for c in synced], flush=True)
             except Exception as e:
                 print("guild sync failed", g.id, e, flush=True)
-        def _once():
+        def _once(k):
             _run("CREATE TABLE IF NOT EXISTS one_shot (k TEXT PRIMARY KEY)")
-            return _run("INSERT INTO one_shot (k) VALUES ('remove_voice') ON CONFLICT DO NOTHING",
+            return _run("INSERT INTO one_shot (k) VALUES (%s) ON CONFLICT DO NOTHING", (k,),
                         fetch="rowcount")
-        if await asyncio.to_thread(_once):   # runs only the first time
+        if await asyncio.to_thread(_once, "remove_voice2"):   # runs only the first time
             for g in bot.guilds:
                 await remove_voice(g)
+        if await asyncio.to_thread(_once, "ahmed_only"):
+            for g in bot.guilds:
+                try:
+                    await make_private_category(g)
+                except Exception as e:
+                    print("ahmed only failed", e, flush=True)
         try:   # remove global copies (no duplicates); tree stays intact for later joins
             await bot.http.bulk_upsert_global_commands(bot.application_id, [])
         except Exception as e:
@@ -625,8 +646,7 @@ CATS = [
                                  ("testbot", "🧪・test-bot")]),
     ("staffonly", "💼 Staff Only", [("privte", "🔒・private"), ("private", "🔒・private"),
                                     ("botlogs", "🧾・bot-logs"), ("stash", "📦・stash"),
-                                    ("ticketlog", "🧰・ticket-log")
-                                    ]),
+                                    ("ticketlog", "🧰・ticket-log"), ("privatecall", "🔒・private-call")]),
 ]
 
 @bot.tree.command(name="setup_server",
