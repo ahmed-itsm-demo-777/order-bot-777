@@ -383,6 +383,15 @@ async def setup_hook():
 _SYNCED = False
 
 @bot.event
+async def on_guild_join(guild):
+    bot.tree.copy_global_to(guild=guild)
+    try:
+        synced = await bot.tree.sync(guild=guild)
+        print("joined + synced to", guild.name, guild.id, [c.name for c in synced], flush=True)
+    except Exception as e:
+        print("join sync failed", guild.id, e, flush=True)
+
+@bot.event
 async def on_ready():
     rows = await asyncio.to_thread(open_listings_with_messages)
     for row in rows:
@@ -398,8 +407,10 @@ async def on_ready():
                 print("synced to", g.name, [c.name for c in synced], flush=True)
             except Exception as e:
                 print("guild sync failed", g.id, e, flush=True)
-        bot.tree.clear_commands(guild=None)   # remove global copies (no duplicates)
-        await bot.tree.sync()
+        try:   # remove global copies (no duplicates); tree stays intact for later joins
+            await bot.http.bulk_upsert_global_commands(bot.application_id, [])
+        except Exception as e:
+            print("global clear failed", e, flush=True)
     print(f"Logged in as {bot.user} ({bot.user.id}); {len(rows)} card(s) re-attached.", flush=True)
 
 @bot.tree.command(name="sell", description="Create a new order card for something you're selling")
