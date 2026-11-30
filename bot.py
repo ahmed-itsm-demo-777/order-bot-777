@@ -255,9 +255,12 @@ class ListingView(discord.ui.LayoutView):
         row = await asyncio.to_thread(get_listing, self.listing_id)
         await interaction.edit_original_response(
             view=ListingView(row), attachments=card_files(row))
+        tch = await create_ticket(interaction.guild, row, order_id, interaction.user) if interaction.guild else None
+        link = (f" Your private ticket: {tch.mention}" if tch
+                else " (Could not open a ticket channel, the seller will contact you.)")
         await interaction.followup.send(
             f"\u2705 Order placed for **{row['title']}** ({row['price']}). "
-            f"Order #{order_id}. The seller has been notified.", ephemeral=True)
+            f"Order #{order_id}.{link}", ephemeral=True)
 
         notice = (f"\U0001F6D2 New order #{order_id}: **{row['title']}** ({row['price']}) "
                   f"bought by {interaction.user.mention}. "
@@ -305,6 +308,101 @@ async def refresh_card(interaction: discord.Interaction, listing_id: int, note: 
         except discord.NotFound:
             pass
     await interaction.followup.send(note, ephemeral=True)
+
+# ---------------------------------------------------------------- order tickets
+
+def _ticket_ids(channel):
+    m = _re.search(r"buyer:(\d+) seller:(\d+)", channel.topic or "")
+    return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+def _staff_roles(guild):
+    return [r for r in (discord.utils.get(guild.roles, name="[OWNER]"),
+                        discord.utils.get(guild.roles, name="[MOD]")) if r]
+
+class TicketView(discord.ui.LayoutView):
+    """Persistent view: one Close button, works in every order ticket."""
+
+    def __init__(self, order_id=None, title="", price="", buyer_id=None, seller_id=None, closed=False):
+        super().__init__(timeout=None)
+        close = discord.ui.Button(label="Closed" if closed else "Close ticket",
+                                  style=discord.ButtonStyle.secondary if closed else discord.ButtonStyle.primary,
+                                  emoji="\U0001F512", disabled=closed, custom_id="orderbot:tclose")
+        close.callback = self.on_close
+        children = [
+            discord.ui.TextDisplay(f"## \U0001F3AB Order #{order_id}" if order_id else "## \U0001F3AB Order ticket"),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(
+                f"\u203a Item : **{title}**\n\u203a Price : **{price}**\n"
+                f"\u203a Order ID : **#{order_id}**\n\u203a Buyer : <@{buyer_id}>\n\u203a Seller : <@{seller_id}>"
+                if order_id else "Order details are above."),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay("Talk about this order here. The seller or staff can close the ticket when done."),
+            discord.ui.ActionRow(close),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(f"-# \u26A1 \u2022 {FOOTER}"),
+        ]
+        self.add_item(discord.ui.Container(*children, accent_colour=BLUE))
+
+    async def on_close(self, interaction: discord.Interaction):
+        ch = interaction.channel
+        buyer_id, seller_id = _ticket_ids(ch)
+        u = interaction.user
+        allowed = (u.id == seller_id or u.guild_permissions.administrator
+                   or u.guild_permissions.manage_channels
+                   or any(r in u.roles for r in _staff_roles(interaction.guild)))
+        if not allowed:
+            await interaction.response.send_message("Only the seller or staff can close this ticket.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        guild = interaction.guild
+        try:
+            archive = next((c for c in guild.categories if _key(c.name) == "archive"), None)
+            if archive is None:
+                archive = await guild.create_category(
+                    "\U0001F5C4 Archive",
+                    overwrites={guild.default_role: discord.PermissionOverwrite(view_channel=False)},
+                    reason="order tickets")
+            buyer = guild.get_member(buyer_id) if buyer_id else None
+            if buyer:
+                await ch.set_permissions(buyer, overwrite=None, reason="ticket closed")
+            await ch.edit(name=ch.name.replace("order-", "closed-order-", 1) if ch.name.startswith("order-") else ch.name,
+                          category=archive, reason="ticket closed")
+            await interaction.followup.send(f"\U0001F512 Ticket closed by {u.mention}. Moved to the archive (staff only).")
+        except Exception as e:
+            await interaction.followup.send(f"Could not close: {e}", ephemeral=True)
+
+async def create_ticket(guild, row, order_id, buyer):
+    """Private channel for one order. Returns the channel or None (never breaks the purchase)."""
+    try:
+        cat = next((c for c in guild.categories if _key(c.name) == "tickets"), None)
+        if cat is None:
+            cat = await guild.create_category(
+                "\U0001F3AB Tickets",
+                overwrites={guild.default_role: discord.PermissionOverwrite(view_channel=False)},
+                reason="order tickets")
+        allow = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                            read_message_history=True, attach_files=True)
+        over = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                      manage_channels=True, read_message_history=True)}
+        over[buyer] = allow
+        seller = guild.get_member(row["seller_id"])
+        if seller:
+            over[seller] = allow
+        for r in _staff_roles(guild):
+            over[r] = allow
+        ch = await guild.create_text_channel(
+            f"order-{order_id}", category=cat, overwrites=over,
+            topic=f"order #{order_id} | buyer:{buyer.id} seller:{row['seller_id']}",
+            reason="order ticket")
+        await ch.send(
+            f"<@{buyer.id}> <@{row['seller_id']}>",
+            view=TicketView(order_id, row["title"], row["price"], buyer.id, row["seller_id"]))
+        return ch
+    except Exception as e:
+        print("ticket creation failed:", e, flush=True)
+        return None
+
 
 class RestockModal(discord.ui.Modal, title="Restock"):
     amount = discord.ui.TextInput(label="Add how many units?", placeholder="e.g. 10",
@@ -382,6 +480,22 @@ async def start_health_server():
 async def setup_hook():
     await start_health_server()
 
+async def remove_voice(guild):
+    """Approved by the owner: remove the voice channels (MAIN, MUSIC, Private Call) and the Voice category."""
+    for ch in list(guild.voice_channels) + list(guild.stage_channels):
+        try:
+            await ch.delete(reason="owner asked: remove voice")
+            print("removed voice channel", ch.name, flush=True)
+        except Exception as e:
+            print("voice remove failed", ch.name, e, flush=True)
+    for cat in list(guild.categories):
+        if _key(cat.name) == "voicechannels" and not cat.channels:
+            try:
+                await cat.delete(reason="owner asked: remove voice")
+                print("removed category", cat.name, flush=True)
+            except Exception as e:
+                print("voice category remove failed", e, flush=True)
+
 _SYNCED = False
 
 @bot.event
@@ -398,6 +512,10 @@ async def on_ready():
     rows = await asyncio.to_thread(open_listings_with_messages)
     for row in rows:
         bot.add_view(ListingView(row), message_id=row["message_id"])
+    try:
+        bot.add_view(TicketView())
+    except Exception as e:
+        print("ticket view register failed", e, flush=True)
     global _SYNCED
     if not _SYNCED:
         _SYNCED = True
@@ -409,6 +527,13 @@ async def on_ready():
                 print("synced to", g.name, [c.name for c in synced], flush=True)
             except Exception as e:
                 print("guild sync failed", g.id, e, flush=True)
+        def _once():
+            _run("CREATE TABLE IF NOT EXISTS one_shot (k TEXT PRIMARY KEY)")
+            return _run("INSERT INTO one_shot (k) VALUES ('remove_voice') ON CONFLICT DO NOTHING",
+                        fetch="rowcount")
+        if await asyncio.to_thread(_once):   # runs only the first time
+            for g in bot.guilds:
+                await remove_voice(g)
         try:   # remove global copies (no duplicates); tree stays intact for later joins
             await bot.http.bulk_upsert_global_commands(bot.application_id, [])
         except Exception as e:
@@ -498,10 +623,10 @@ CATS = [
     ("shop", "🛒 Shop", [("orders", "🛒・orders")]),
     ("chatting", "💬 Chatting", [("generalchat", "💬・general-chat"), ("botcommands", "🤖・bot-commands"),
                                  ("testbot", "🧪・test-bot")]),
-    ("voicechannels", "🎤 Voice", [("music", "🔊 [MUSIC]"), ("main", "🗣 [MAIN]")]),
     ("staffonly", "💼 Staff Only", [("privte", "🔒・private"), ("private", "🔒・private"),
                                     ("botlogs", "🧾・bot-logs"), ("stash", "📦・stash"),
-                                    ("ticketlog", "🧰・ticket-log"), ("privatecall", "🔒・private-call")]),
+                                    ("ticketlog", "🧰・ticket-log")
+                                    ]),
 ]
 
 @bot.tree.command(name="setup_server",
