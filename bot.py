@@ -564,6 +564,20 @@ async def on_ready():
                             print("removed empty Voice category", flush=True)
                 except Exception as e:
                     print("restore failed", e, flush=True)
+        if await asyncio.to_thread(_once, "remove_voice_cat2"):
+            for g in bot.guilds:
+                try:
+                    chans = await g.fetch_channels()
+                    for c in chans:
+                        if isinstance(c, discord.CategoryChannel) and _key(c.name) == "voicechannels":
+                            kids = [x for x in chans if x.category_id == c.id]
+                            if kids:
+                                print("Voice category not empty, kept:", [k.name for k in kids], flush=True)
+                            else:
+                                await c.delete(reason="owner asked: remove voice")
+                                print("removed empty Voice category (forced)", flush=True)
+                except Exception as e:
+                    print("voice category removal failed", e, flush=True)
         if await asyncio.to_thread(_once, "ahmed_only"):
             for g in bot.guilds:
                 try:
